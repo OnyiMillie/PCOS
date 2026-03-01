@@ -1,0 +1,582 @@
+---
+title: "pcos"
+output: word_document
+date: "2026-02-28"
+---
+
+```{r}
+install.packages(c("ResourceSelection")) 
+```
+
+
+# Load libraries
+```{r}
+library(tidyverse)
+library(readr)
+library(dplyr)
+library(rsample)
+library(recipes)
+library(ggplot2)      
+library(tidymodels)
+packageVersion("ggplot2")
+library(rpart)
+library(rpart.plot)
+library(caret)
+library(broom)
+library(pROC)
+library(car)
+library(ResourceSelection)
+library(randomForest)
+library(e1071)
+```
+## Load the dataset
+```{r}
+df <- read.csv("PCOS_data_without_infertility.csv", stringsAsFactors = FALSE)
+head(df)
+```
+```{r}
+str(df)
+```
+# check for exact duplicate rows
+```{r}
+any(duplicated(df))
+```
+```
+# remove duplicate 
+```{r}
+df_clean <- df[!duplicated(df), ]
+n_removed <- nrow(df) - nrow(df_clean)
+n_removed
+```
+
+
+# check for missing values
+```{r}
+sum(is.na(df))
+na_by_col <- sort(colSums(is.na(df)), decreasing = TRUE)
+na_by_col
+```
+
+# percentage missing
+```{r}
+pct_na_by_col <- sort(colMeans(is.na(df)) * 100, decreasing = TRUE)
+pct_na_by_col
+```
+
+# columns with missing values
+```{r}
+names(na_by_col[na_by_col > 0])
+```
+
+
+# Drop columns with “too much” missingness
+```{r}
+threshold <- 0.30
+keep_cols <- colMeans(is.na(df)) <= threshold
+df_no_na <- df[,keep_cols]
+df_no_na <- df %>% tidyr::drop_na()
+
+c(before_rows = nrow(df), after_rows = nrow(df_no_na))
+c(before_na = sum(is.na(df)), after_na = sum(is.na(df_no_na)))
+```
+
+# Identify the dependent variable
+# List each column’s type + number of unique values
+```{r}
+var_profile <- tibble(
+  var = names(df),
+  class = sapply(df, \(x) paste(class(x), collapse = ", ")),
+  n_unique = sapply(df, \(x) dplyr::n_distinct(x, na.rm = TRUE)),
+  n_missing = sapply(df, \(x) sum(is.na(x)))
+) %>% arrange(n_unique)
+
+var_profile
+```
+
+
+```{r}
+targets <- c("PCOS..Y.N.", "Pregnant.Y.N.", "Weight.gain.Y.N.",
+             "hair.growth.Y.N.", "Skin.darkening..Y.N.")
+
+lapply(targets, function(t){
+  list(
+    target = t,
+    counts = table(df[[t]], useNA = "ifany"),
+    prop = prop.table(table(df[[t]], useNA = "ifany"))
+  )
+})
+```
+
+
+```{r}
+sum(!is.na(df$PCOS..Y.N.))   # usable rows for PCOS classification
+nrow(df)
+```
+
+```{r}
+table(df$PCOS..Y.N., useNA = "no")
+prop.table(table(df$PCOS..Y.N., useNA = "no"))
+```
+
+
+# prepare the dependent variable for modelling
+# Set the dependent variable (as a factor)
+```{r}
+df$PCOS <- factor(df$PCOS..Y.N., levels = c(0,1), labels = c("No", "Yes"))
+```
+
+# define (extract) the top 5 independent variable
+# 1) Drop obvious ID/leakage columns (keep only predictors + target)
+```{r}
+drop_cols <- c("Sl..No", "Patient.File.No.", "X", "PCOS")
+drop_cols <- drop_cols[drop_cols %in% names(df)]  # keep only those that exist
+
+model_df <- df[, setdiff(names(df), drop_cols)]
+model_df <- na.omit(model_df)
+```
+
+# fit tree
+```{r}
+fit <- rpart(PCOS..Y.N. ~ ., data = model_df, method = "class")
+```
+
+# Top 5 independent variables
+```{r}
+imp <- fit$variable.importance
+top5_vars <- names(sort(imp, decreasing = TRUE))[1:5]
+
+top5_vars
+`
+
+#  top 5 correct independent variables
+```{r}
+top5_vars <- c("AMH.ng.mL.", "Follicle.No...R.", "II....beta.HCG.mIU.mL.", "hair.growth.Y.N.", "Skin.darkening..Y.N.")
+y <- "PCOS..Y.N."
+```
+
+
+# correlation matrix
+```{r}
+num_top5 <- df %>%
+  select(all_of(top5_vars)) %>%
+  select(where(is.numeric)) %>%
+  na.omit()
+
+cor_mat <- cor(num_top5, use = "pairwise.complete.obs", method = "pearson")
+round(cor_mat, 3)
+```
+
+
+# Boxplot
+```{r}
+par(mfrow = c(2,3))
+
+for(v in top5_vars){
+  if(is.numeric(df[[v]])){
+    boxplot(df[[v]] ~ df[[y]],
+            main = paste("Boxplot:", v, "by PCOS"),
+            xlab = "PCOS..Y.N. (0/1)", ylab = v)
+  }
+}
+
+par(mfrow = c(1,1))
+```
+
+# Scatterplot
+```{r}
+library(ggplot2)
+
+df_plot <- df %>%
+  select(all_of(c(y, top5_vars))) %>%
+  na.omit() %>%
+  mutate(PCOS = factor(.data[[y]], labels = c("No PCOS", "PCOS")))
+
+# first two top predictors
+ggplot(df_plot, aes(x = .data[[top5_vars[1]]], y = .data[[top5_vars[2]]], color = PCOS)) +
+  geom_point(alpha = 0.7) +
+  labs(x = top5_vars[1], y = top5_vars[2], title = "Scatterplot (Top predictors)") +
+  theme_minimal()
+```
+
+# convert to numeric
+```{r}
+# Convert to numeric (handles character numbers; non-numeric becomes NA)
+df$AMH.ng.mL. <- suppressWarnings(as.numeric(df$AMH.ng.mL.))
+df$II....beta.HCG.mIU.mL. <- suppressWarnings(as.numeric(df$II....beta.HCG.mIU.mL.))
+
+# Keep only numeric cols among top5
+top5_num <- top5_vars[sapply(top5_vars, function(v) is.numeric(df[[v]]))]
+
+# Pairs plot (remove NAs)
+pairs(na.omit(df[, top5_num]), main = "Pairs plot: Top predictors (numeric)")
+```
+
+# all 5 predictors
+```{r}
+pairs(df[, top5_vars], main = "Pairs plot: Top 5 predictors")
+```
+
+
+# Outcome + top 5 predictors
+```{r}
+y <- "PCOS..Y.N."
+xvars <- c("AMH.ng.mL.","Follicle.No...R.","II....beta.HCG.mIU.mL.",
+           "Skin.darkening..Y.N.","hair.growth.Y.N.")
+```
+
+# Build modelling dataset from df (not from old train/test)
+```{r}
+dat <- df[, c(y, xvars)]
+dat <- na.omit(dat)
+```
+
+# Convert outcome ONCE (from 0/1 to NoPCOS/PCOS)
+```{r}
+dat[[y]] <- factor(dat[[y]], levels = c(0,1), labels = c("NoPCOS","PCOS"))
+```
+
+# Convert binary predictors ONCE
+```{r}
+bin_vars <- c("Skin.darkening..Y.N.","hair.growth.Y.N.")
+for(v in bin_vars){
+  dat[[v]] <- factor(dat[[v]], levels = c(0,1), labels = c("No","Yes"))
+}
+```
+
+# Split AFTER conversions
+```{r}
+set.seed(123)
+idx <- createDataPartition(dat[[y]], p = 0.80, list = FALSE)
+train <- dat[idx, ]
+test  <- dat[-idx, ]
+
+table(train[[y]], useNA = "ifany")
+colSums(is.na(train))
+
+```
+
+# Scale numeric vars for SVM
+```{r}
+num_vars <- setdiff(xvars, bin_vars)
+pp <- preProcess(train[, num_vars], method = c("center","scale"))
+train_s <- train
+test_s  <- test
+train_s[, num_vars] <- predict(pp, train[, num_vars])
+test_s[,  num_vars] <- predict(pp, test[,  num_vars])
+```
+
+# Classification metrics + AUC
+```{r}
+print_metrics <- function(true, prob, cutoff=0.5, positive="PCOS"){
+  pred <- factor(ifelse(prob >= cutoff, positive, "NoPCOS"), levels = levels(true))
+  cat("\nConfusion Matrix (cutoff =", cutoff, ")\n")
+  print(confusionMatrix(pred, true, positive = positive))
+
+  roc_obj <- roc(true, prob, levels = c("NoPCOS","PCOS"), direction = "<")
+  cat("\nAUC\n")
+  print(as.numeric(auc(roc_obj)))
+}
+
+cat("\nClass balance (train)\n"); print(table(train[[y]])); print(prop.table(table(train[[y]])))
+cat("\nClass balance (test)\n");  print(table(test[[y]]));  print(prop.table(table(test[[y]])))
+```
+## Stratifies train and test splits show that No PCOS was ~67.3%, while PCOS was 32.7%. This means any differences in model performance are not due to a “bad split"
+
+
+# logistics model
+colSums(is.na(train[, c("PCOS..Y.N.", "hair.growth.Y.N.", "Skin.darkening..Y.N.")]))
+
+table(train[["PCOS..Y.N."]], useNA = "ifany")
+table(train[["hair.growth.Y.N."]], useNA = "ifany")
+table(train[["Skin.darkening..Y.N."]], useNA = "ifany")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Train/test split (stratified)
+```{r}
+set.seed(123)
+idx <- createDataPartition(dat[[y]], p = 0.80, list = FALSE)
+train <- dat[idx, ]
+test  <- dat[-idx, ]
+```
+
+### Logistic Regression (run now)
+```{r}
+m_logit <- glm(PCOS..Y.N. ~ ., data = train, family = binomial())
+
+cat("\n--- Odds Ratios (OR) + 95% CI + p-values ---\n")
+or_tbl <- broom::tidy(m_logit, conf.int = TRUE, exponentiate = TRUE)
+print(or_tbl)
+
+cat("\n--- Test metrics (Confusion Matrix + AUC) ---\n")
+prob_logit <- predict(m_logit, newdata = test, type = "response")
+print_metrics(test[[y]], prob_logit, cutoff = 0.5)
+
+cat("\n--- Diagnostic: VIF ---\n")
+print(car::vif(m_logit))
+
+```
+######## Strongest predictors (p-value + OR)
+
+Follicle.No...R.: OR 1.60 (95% CI 1.45–1.79), p = 1.16e-18 → strongest numeric predictor.
+
+hair.growth (Yes vs No): OR 7.99 (95% CI 4.04–16.5), p = 6.24e-09 → very strong clinical sign.
+
+Skin.darkening (Yes vs No): OR 5.90 (95% CI 3.07–11.7), p = 1.65e-07 → strong clinical sign.
+
+AMH.ng.mL.: OR 1.07 (95% CI 1.02–1.14), p = 0.0103 → modest but significant hormonal marker.
+
+II….beta.HCG: OR ~ 1.00, p = 0.531 → not a meaningful predictor here.
+
+##### Healthcare sentences (OR interpretation)
+
+Follicle.No...R.: Each +1 follicle on the right ovary is associated with ~60% higher odds of PCOS (OR 1.60), holding other factors constant.
+
+hair.growth (Yes): Reporting hair growth is associated with ~8× higher odds of PCOS compared with no hair growth (OR 7.99).
+
+Skin.darkening (Yes): Reporting skin darkening is associated with ~5.9× higher odds of PCOS compared with no skin darkening (OR 5.90).
+
+AMH.ng.mL.: Each +1 ng/mL increase in AMH is associated with ~7% higher odds of PCOS (OR 1.07).
+
+II….beta.HCG: The estimated effect is ~null (OR≈1), suggesting no clinically relevant association with PCOS in this model.
+
+#### Model fit metrics (test set)
+
+The model shows strong discrimination: AUC = 0.953. Classification performance is high with accuracy = 0.888, sensitivity = 0.743 (detects ~74% of PCOS), specificity = 0.958 (rules out ~96% of non-PCOS), and balanced accuracy = 0.851.
+
+#### Diagnostics
+
+Multicollinearity is negligible (VIF ~ 1.00–1.21 across predictors), indicating stable coefficient estimates and interpretable odds ratios for the selected top-5 predictor model.
+
+
+Model 2: Decision Tree (rpart)
+```{r}
+
+m_tree <- rpart(PCOS..Y.N. ~ ., data = train, method = "class", cp = 0.01)
+
+cat("\n--- Complexity table (cp, xerror) ---\n")
+print(printcp(m_tree))
+plotcp(m_tree)
+
+cat("\n--- Variable importance ---\n")
+print(m_tree$variable.importance)
+
+# Plot tree
+rpart.plot(m_tree, type = 2, extra = 104, fallen.leaves = TRUE)
+
+# Predictions + metrics
+prob_tree <- predict(m_tree, newdata = test, type = "prob")[, "PCOS"]
+print_metrics(test[[y]], prob_tree, cutoff = 0.5)
+
+```
+#### Decision Tree Model Report
+Strongest Predictors (based on tree structure)
+
+The primary split occurs on Follicle.No...R. < 9, indicating follicle count is the most influential predictor of PCOS classification.
+
+Subsequent important predictors include:
+
+hair.growth.Y.N.
+
+Skin.darkening..Y.N.
+
+II....beta.HCG.mIU.mL.
+
+These variables repeatedly appear in upper tree levels, confirming strong predictive contribution.
+#### Why This Model Form Fits
+
+The decision tree is appropriate because:
+
+PCOS diagnosis may depend on clinical thresholds, not strictly linear effects.
+
+It models interactions automatically (e.g., follicle count × hair growth).
+
+It produces interpretable clinical pathways.
+
+
+###  Model 3: Random Forest
+```{r}
+set.seed(123)
+m_rf <- randomForest(PCOS..Y.N. ~ ., data = train, ntree = 500, importance = TRUE)
+
+cat("\n--- RF printout (includes OOB error) ---\n")
+print(m_rf)
+
+cat("\n--- Variable importance (MeanDecreaseGini) ---\n")
+print(importance(m_rf))
+varImpPlot(m_rf)
+
+# Predictions + metrics
+prob_rf <- predict(m_rf, newdata = test, type = "prob")[, "PCOS"]
+print_metrics(test[[y]], prob_rf, cutoff = 0.5)
+```
+##  Random Forest Model Report
+Strongest Predictors (Variable Importance)
+
+Based on both Mean Decrease Accuracy and Mean Decrease Gini:
+
+Follicle.No...R. (strongest predictor)
+
+hair.growth.Y.N.
+
+Skin.darkening..Y.N.
+
+AMH.ng.mL.
+
+II....beta.HCG.mIU.mL. (weakest)
+
+Follicle count clearly contributes the most to classification performance.
+
+
+## ### BOX 4 — Model 4: SVM (Radial) with tuning (uses scaled numeric predictors)
+# one-hot encoding for factors
+```{r}
+X_train <- model.matrix(PCOS..Y.N. ~ . , data = train)[, -1]  # drop intercept
+X_test  <- model.matrix(PCOS..Y.N. ~ . , data = test)[, -1]
+
+y_train <- train$PCOS..Y.N.
+y_test  <- test$PCOS..Y.N.
+```
+# Scale numeric columns (SVM likes scaling)
+```{r}
+pp <- preProcess(X_train, method = c("center", "scale"))
+X_train_s <- predict(pp, X_train)
+X_test_s  <- predict(pp, X_test)
+```
+# Tune SVM
+```{r}
+set.seed(123)
+svm_tuned <- tune.svm(
+  x = X_train_s, y = y_train,
+  kernel = "radial",
+  gamma = 2^(-5:1),
+  cost  = 2^(0:6)
+)
+
+svm_tuned$best.parameters
+m_svm <- svm_tuned$best.model
+```
+# Evaluate (classes)
+```{r}
+svm_pred <- predict(m_svm, newdata = X_test_s)
+confusionMatrix(svm_pred, y_test, positive = "PCOS")
+```
+## Model fit metrics
+
+Accuracy: 0.897
+
+Sensitivity (PCOS recall): 0.771 → correctly identifies ~77% of PCOS cases
+
+Specificity: 0.958 → correctly rules out ~96% of non-PCOS
+
+Balanced Accuracy: 0.865
+
+Kappa: 0.758 (strong agreement beyond chance)
+
+
+## AUC for SVM
+```{r}
+m_svm_prob <- svm(
+  x = X_train_s, y = y_train,
+  kernel = "radial",
+  gamma = svm_tuned$best.parameters$gamma,
+  cost  = svm_tuned$best.parameters$cost,
+  probability = TRUE
+)
+
+svm_prob <- attr(predict(m_svm_prob, X_test_s, probability = TRUE),
+                 "probabilities")[, "PCOS"]
+
+roc_obj <- pROC::roc(y_test, svm_prob, levels = c("NoPCOS","PCOS"), direction = "<")
+pROC::auc(roc_obj)
+```
+## The radial SVM achieved strong classification performance on the test set with accuracy = 0.897, sensitivity = 0.771, specificity = 0.958, and balanced accuracy = 0.865. Discrimination was excellent (AUC = 0.9516), indicating the model reliably separates PCOS from non-PCOS cases.
+
+
+###  Model 5: Improved / Alternative Model (Interaction)
+# Rationale: AMH and Follicle count are physiologically linked, so interaction is defensible.
+```{r}
+
+m_imp <- glm(
+  PCOS..Y.N. ~ `AMH.ng.mL.` * `Follicle.No...R.` +
+    `II....beta.HCG.mIU.mL.` + `Skin.darkening..Y.N.` + `hair.growth.Y.N.`,
+  data = train,
+  family = binomial()
+)
+
+cat("\n--- COEFFICIENTS + p-values ---\n")
+print(summary(m_imp))
+
+cat("\n--- OR + 95% CI + p-values ---\n")
+print(broom::tidy(m_imp, conf.int = TRUE, exponentiate = TRUE))
+
+cat("\n--- Compare Improved vs Base logistic (AIC + LR test) ---\n")
+print(AIC(m_logit, m_imp))
+print(anova(m_logit, m_imp, test = "Chisq"))
+```
+### Follicle.No...R. remained the strongest numeric predictor: OR = 1.66 (95% CI 1.44–1.95), p = 4.14e-11 → each additional right-ovary follicle is associated with ~66% higher odds of PCOS, adjusted
+
+# Predictions + metrics
+```{r}
+prob_imp <- predict(m_imp, newdata = test, type = "response")
+print_metrics(test[[y]], prob_imp, cutoff = 0.5)
+```
+## This model shows strong classification performance with accuracy = 0.888 and Kappa = 0.734, indicating substantial agreement beyond chance. Discrimination is excellent with AUC = 0.957, meaning the model separates PCOS from non-PCOS very well
+
+# Diagnostics (same as logistic)
+```{r}
+cat("\n--- Diagnostic: VIF ---\n")
+print(car::vif(m_imp))
+
+cat("\n--- Diagnostic: Hosmer–Lemeshow ---\n")
+print(ResourceSelection::hoslem.test(as.numeric(test[[y]]=="PCOS"), prob_imp, g = 10))
+```
+### Multicollinearity (VIF)
+Because the model includes an interaction term (AMH × Follicle.No...R.), standard VIFs inflate by construction. Even so, the diagnostics suggest notable collinearity involving AMH and the interaction term:
+
+AMH.ng.mL. VIF = 6.89 (moderately high)
+
+AMH:Follicle interaction VIF = 7.71 (moderately high)
+
+Follicle count VIF = 2.52; all others ≈ 1 (low)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
